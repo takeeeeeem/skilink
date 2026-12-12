@@ -1,0 +1,240 @@
+<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SkiLink | 受信</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:570px;padding:32px 16px;background:#f1f5f7;color:#112c3b;font:16px/1.6 system-ui}header{display:flex;align-items:center;justify-content:space-between}small{color:#516678}b{font-size:21px}section{background:white;border-radius:20px;padding:22px;margin:16px 0;box-shadow:0 4px 15px #143c5208}h1{font-size:20px;margin:0}strong{font-size:44px;letter-spacing:-2px}progress{width:100%;accent-color:#087d71;height:16px}button,label,a{font:inherit;font-weight:600;display:block;text-align:center;width:100%;border:none;padding:13px;border-radius:12px;margin-top:12px;cursor:pointer;background:#086c65;color:white;text-decoration:none}label,#stop{background:#e3eff0;color:#18434b}button:disabled{opacity:.5}p{margin:6px 0}#info{font-size:14px;color:#385871}#status{overflow-wrap:anywhere}input,[hidden]{display:none}
+</style>
+<header><b>SkiLink 1.3</b><small>100 Hz　/　板センサー</small></header>
+<section><h1>滑走データの受信</h1><strong id="pct">0%</strong><progress id="bar" max="4269" value="0"></progress>
+<div id="info">記録を選択</div><p id="status" role="status">接続待ち</p>
+<button id="start">接続して計測開始</button><button id="finish" hidden style="background:#b63622">計測停止・受信</button><button id="go">最新の記録を受信</button><button id="old" style="background:#e3eff0;color:#18434b">10分の基準記録を受信</button><button id="stop" hidden>受信を中止</button>
+<div id="exports" hidden>
+<div id="graph"></div><p id="match"></p><small id="backup"></small>
+<button id="share">CSV を共有・保存</button>
+<p id="notice" role="status"></p>
+<details><summary>その他の保存方法</summary>
+<button id="copy">CSV 全文をコピー</button>
+<a id="save" hidden download="SkiLink_60000.csv">CSV をダウンロード</a></details></div></section>
+<section><h1>保存したログを検証</h1><small>nRF Connect の累積ログを選択。データはこの端末内だけで処理します。</small>
+<label id="pick">SkiBLE.txt を選ぶ<input id="file" type="file"></label></section>
+<small>SkiField 用。計測中に切断された場合は「最新の記録を受信」で再接続。受信中は画面を開いたままにしてください。検証済みデータはこのブラウザ内にも一時保存します。URL変更や履歴消去で失われるため、別途保存してください。</small>
+<script>
+let count=60000,pages=4002,N=4269,size=1024512
+function configure(n){
+ if(!Number.isInteger(n)||n<1||n>60000)throw Error('件数が範囲外です')
+ count=n;pages=Math.ceil(n/15)+2;size=pages*256;N=Math.ceil(size/240)
+}
+class LogData{
+ constructor(){this.b=new Uint8Array(size);this.ids=new Set}
+ add(p){
+  if(p[0]!==166)return
+  let a=(p[1]+256*p[2])*256+p[3],i=a/240
+  if(!Number.isInteger(i)||i>=N||p.length!==(4+Math.min(240,size-a)))return
+  this.b.set(p.subarray(4),a);this.ids.add(i)
+ }
+ missing(){let out=[];for(let i=0;i<N;i++)if(!this.ids.has(i))out.push(i);return out}
+ importLog(txt){
+  for(let line of txt.split(/\r?\n/)){
+   if(!line.includes('Updated Value of Characteristic 6E400003-'))continue
+   let hex=line.split(' to ')[1]||''
+   if(hex.startsWith('A6'))this.add(Uint8Array.from(hex.match(/../g)?.length?hex.match(/[\da-f]{2}/gi):[],x=>parseInt(x,16)))
+  }
+ }
+ verify(){
+  if(this.ids.size!==N)return false
+  let v=new DataView(this.b.buffer),u=i=>v.getUint32(i,true)
+  for(let j=0;j<pages;j++){
+   let k=256*j,c=-1
+   for(let i=k;i<k+252;i++){c^=this.b[i];for(let z=0;z<8;z++)c=(c>>>1)^((c&1)?0xedb88320:0)}
+   if((~c>>>0)!==u(k+252)||u(k)!==0x31494b53||u(k+4)!==j||u(k+8)!==(j===0||j===pages-1?0:Math.min(15,count-(j-1)*15))){
+    for(let i=Math.floor(k/240);i<=Math.floor((k+255)/240);i++)this.ids.delete(i)
+   }
+  }
+  if(this.ids.size!==N)return false
+  if(u((pages-1)*256+12)!==count)throw Error('終了レコードが一致しません')
+  return true
+ }
+ csv(){
+  const v=new DataView(this.b.buffer),out=['idx,t_us,dt_us,ax,ay,az,gx,gy,gz'];let prev=0
+  for(let i=0;i<count;i++){
+   const k=256*(1+Math.floor(i/15))+12+16*(i%15),t=v.getUint32(k,true),a=j=>v.getInt16(k+4+2*j,true)
+   if(t<=prev)throw Error('時刻の異常 '+i)
+   out.push([i,t,t-prev,...[3,4,5].map(j=>(a(j)*.000488).toFixed(6)),...[0,1,2].map(j=>(a(j)*.07).toFixed(5))].join(','));prev=t
+  }
+  return out.join('\n')
+ }
+}
+function batches(ids){
+ let cmds=[],cmd='R'
+ for(let id of ids){
+  if(cmd.length+String(id).length+2>20){cmds.push(cmd+';');cmd='R'}
+  cmd+=(cmd==='R'?'':',')+id
+ }
+ if(cmd!=='R')cmds.push(cmd+';')
+ return cmds
+}
+// UI
+const el=id=>document.getElementById(id),msg=x=>el('status').textContent=x
+let data,dev,rx,tx,active=false,timer,draw,round,queue,began,url
+let polling,recording=false,stopping=false
+function render(){
+ if(recording)return
+ let n=data.ids.size
+ el('pct').textContent=(Math.floor(1000*n/N)/10)+'%'
+ el('bar').max=N;el('bar').value=n
+ el('info').textContent=n.toLocaleString()+' / '+N.toLocaleString()+' パケット　未確認 '+(N-n)+(active?'　'+Math.floor((Date.now()-began)/1000)+' 秒':'')
+}
+function reset(){
+ el('exports').hidden=true;el('notice').textContent='';el('match').textContent='';el('backup').textContent='';
+ data=new LogData;round=0;queue=[];el('save').hidden=true
+ if(url)URL.revokeObjectURL(url);render()
+}
+function end(text){
+ clearTimeout(polling);recording=stopping=false
+ el('start').disabled=!navigator.bluetooth;el('finish').hidden=true
+ active=false;clearTimeout(timer);clearInterval(draw)
+ if(tx)tx.removeEventListener('characteristicvaluechanged',handle)
+ if(dev){dev.removeEventListener('gattserverdisconnected',lost);if(dev.gatt.connected)dev.gatt.disconnect()}
+ el('old').disabled=el('go').disabled=!navigator.bluetooth;el('stop').hidden=true;el('pick').hidden=false
+ render();msg(text)
+}
+let fileObj,csvText
+const note=t=>el('notice').textContent=t
+function plotRun(){
+ const v=new DataView(data.b.buffer),pts=[],step=Math.ceil(count/800)
+ let peak=0,elapsed=0
+ for(let i=0;i<count;i++){
+  const k=256*(1+Math.floor(i/15))+12+16*(i%15),x=v.getInt16(k+4,true)*.07
+  elapsed=v.getUint32(k,true)/1e6;peak=Math.max(peak,Math.abs(x))
+  if(i%step===0||i===count-1)pts.push([elapsed,x])
+ }
+ const scale=Math.max(1,peak)
+ const line=pts.map(([t,x])=>[(320*t/elapsed).toFixed(2),(72-68*x/scale).toFixed(2)].join(',')).join(' ')
+ el('graph').innerHTML='<h1>X軸の角速度</h1><small>最大絶対値 '+peak.toFixed(1)+' °/s　・　'+elapsed.toFixed(2)+' 秒</small><svg viewBox="0 0 320 144" width="100%" aria-label="X軸の角速度"><path d="M0 72H320" stroke="#9bacb0"/><polyline fill="none" stroke="#086c65" stroke-width="1.5" points="'+line+'"/></svg><small>左端が開始、右端が終了。中央線は 0 °/s。</small>'
+}
+function finish(restored=false){
+ const current=data
+ csvText=data.csv()
+ const report=restored?'前回の受信結果を復元':active?'BLE受信 '+((Date.now()-began)/1000).toFixed(1)+' 秒・再送 '+round+' 周':'ログを復元'
+ end(report+'。'+pages+'ページ・'+count.toLocaleString()+'件を検証済み。')
+ plotRun()
+ el('save').download='SkiLink_'+count+'.csv'
+ el('exports').hidden=false
+ try{
+  fileObj=new File([csvText],'SkiLink_'+count+'.csv',{type:'text/csv'})
+  url=URL.createObjectURL(fileObj);el('save').href=url;el('save').hidden=false
+ }catch(e){fileObj=null}
+ if(!fileObj||!navigator.share)el('share').textContent='CSV をコピーして保存'
+ try{
+  if(!restored){
+   let str=''
+   for(let i=0;i<size;i+=4096)str+=String.fromCharCode(...data.b.subarray(i,i+4096))
+   localStorage.setItem('run12',count+':'+btoa(str))
+  }
+  el('backup').textContent='このブラウザに一時保存済み'
+ }catch(e){el('backup').textContent='一時保存できません。画面を閉じる前に書き出してください。'}
+ try{
+ crypto.subtle.digest('SHA-256',data.b).then(buf=>{
+  if(data!==current)return
+  const hex=Array.from(new Uint8Array(buf),v=>v.toString(16).padStart(2,'0')).join('')
+  el('match').textContent=hex==='21d03e7ed1500b78ab94a69f7324e4eecc273580044909d3df974403bdfb695e'||hex==='fba612f9755c4a0a5bdfdacf4d3b46013189cf206c705a0fde8ac0c2b864cc91'?'✓ USB基準データと一致':'CRC確認済み・照合対象外の記録'
+ }).catch(()=>{})
+ }catch(e){}
+}
+async function copyCSV(){
+ note('コピー中…')
+ try{await navigator.clipboard.writeText(csvText);note('CSV全文をコピーしました。メモなどに貼り付けてください。')}
+ catch(e){
+  const field=document.createElement('textarea');field.readOnly=true;field.value=csvText;field.style.width='100%'
+  el('notice').textContent='長押しで全文を選択し、コピーしてください。';el('notice').appendChild(field);field.focus();field.select()
+ }
+}
+el('copy').onclick=copyCSV
+el('save').onclick=()=>note('保存先が表示されない場合は「CSV 全文をコピー」をお試しください。')
+el('share').onclick=async()=>{
+ if(!fileObj||!navigator.share)return copyCSV()
+ try{
+  let f=fileObj
+  if(navigator.canShare&&!navigator.canShare({files:[f]})){
+   f=new File([csvText],'SkiLink_'+count+'.txt',{type:'text/plain'})
+   if(!navigator.canShare({files:[f]}))return copyCSV()
+  }
+  note('共有メニューから「ファイルに保存」を選択してください。')
+  await navigator.share({files:[f]})
+  note('共有操作が終了しました。保存先で '+f.name+' を確認してください。')
+ }catch(e){note(e.name==='AbortError'?'共有をキャンセルしました。':'共有できません。その他の保存方法をお試しください。')}
+}
+function lost(){end('切断されました。計測は継続する場合があります。「最新の記録を受信」で再接続してください。')}
+function watch(){clearTimeout(timer);timer=setTimeout(()=>{if(active){if(data.verify())finish();else end('10秒間応答がありません。再接続してください。')}},10000)}
+async function send(cmd){
+ if(!active)return
+ watch()
+ try{const bytes=new TextEncoder().encode(cmd);if(rx.writeValueWithResponse)await rx.writeValueWithResponse(bytes);else await rx.writeValue(bytes)}catch(e){if(active)end(String(e))}
+}
+function handle(e){
+ if(!active)return
+ try{
+  watch();let v=e.target.value,p=new Uint8Array(v.buffer,v.byteOffset,v.byteLength)
+  if(p[0]===166){data.add(p);return}
+  let line=new TextDecoder().decode(p)
+  if(line.startsWith('RUN2 ')){
+   const [,state,num,cap,runs]=line.trim().split(' ')
+   clearTimeout(polling)
+   if(state==='RUN'){
+    recording=true;el('finish').hidden=false;el('stop').hidden=true
+    el('pct').textContent=(Number(num)/100).toFixed(1)+' 秒'
+    el('bar').max=Number(cap)||60000;el('bar').value=Number(num)
+    el('info').textContent=num+' 件　残り約 '+Math.max(0,Math.floor(((Number(cap)||60000)-num)/100))+' 秒'
+    msg(stopping?'停止を確認中':'計測中　画面は開いたままにしてください')
+    polling=setTimeout(()=>send(stopping?'E':'I'),1000);return
+   }
+   recording=stopping=false;el('finish').hidden=true;el('stop').hidden=false
+   began=Date.now();msg('最新の記録を受信中')
+   if(state!=='DONE')throw Error('マイコンの状態 '+state+' / '+num+' 件')
+   configure(Number(num));data=new LogData;render();send('N');return
+  }
+  if(line==='NO_SPACE')throw Error('残り容量が不足しています。既存の記録は保持されています。');if(!line.startsWith('DONE '))throw Error(line)
+  if(!queue.length){
+   if(data.verify()){finish();return}
+   if(++round>5){end('再送上限に達しました。未確認 '+data.missing().length+' 件');return}
+   queue=batches(data.missing());msg('不足分を再受信中　'+round+' 回目')
+  }
+  send(queue.shift())
+ }catch(e){end(String(e))}
+}
+el('start').onclick=()=>connectRun('B')
+el('finish').onclick=()=>{if(recording&&!stopping){stopping=true;clearTimeout(polling);msg('停止中');send('E')}}
+el('go').onclick=()=>connectRun('I')
+el('old').onclick=()=>connectRun('A')
+async function connectRun(command){
+ el('start').disabled=true
+ configure(60000);el('old').disabled=true
+ reset();active=true;began=Date.now();el('go').disabled=true;el('pick').hidden=true;msg('SkiBLE を選択してください')
+ const uuid=i=>'6e40000'+i+'-b5a3-f393-e0a9-e50e24dcca9e'
+ try{
+  dev=await navigator.bluetooth.requestDevice({filters:[{name:'SkiBLE'}],optionalServices:[uuid(1)]})
+  dev.addEventListener('gattserverdisconnected',lost)
+  const server=await dev.gatt.connect(),svc=await server.getPrimaryService(uuid(1))
+  rx=await svc.getCharacteristic(uuid(2));tx=await svc.getCharacteristic(uuid(3))
+  tx.addEventListener('characteristicvaluechanged',handle);await tx.startNotifications()
+  began=Date.now();draw=setInterval(render,300);el('stop').hidden=false;msg('受信中');await send(command)
+ }catch(e){end(String(e))}
+}
+el('stop').onclick=()=>end('受信を中止しました')
+el('file').onchange=async e=>{
+ const f=e.target.files[0];if(!f)return
+ configure(60000);reset();el('start').disabled=true;el('old').disabled=true;msg('ログを照合中');el('go').disabled=true
+ try{data.importLog(await f.text());if(data.verify())finish();else end('未確認のパケットが '+data.missing().length+' 個あります。')}catch(err){end(String(err))}
+ e.target.value=''
+}
+if(!navigator.bluetooth){el('start').disabled=true;el('old').disabled=true;el('go').disabled=true;msg('ここではBluetoothを使用できません。保存済みログを検証できます。')}
+try{
+ const prev=localStorage.getItem('run12')
+ if(prev){
+  configure(Number(prev.split(':')[0]));reset();const raw=atob(prev.split(':')[1])
+  if(raw.length===size){
+   for(let i=0;i<size;i++)data.b[i]=raw.charCodeAt(i)
+   for(let i=0;i<N;i++)data.ids.add(i)
+   if(data.verify())finish(true)
+  }
+ }
+}catch(e){}
+</script></html>
